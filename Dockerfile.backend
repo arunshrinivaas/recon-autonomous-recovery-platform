@@ -1,0 +1,43 @@
+# Multi-stage OCI Containerfile for RECON Backend (API & Worker)
+FROM docker.io/library/python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/requirements.lock /build/requirements.lock
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -r /build/requirements.lock
+
+FROM docker.io/library/python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/app"
+
+RUN groupadd --gid 10001 recon \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin recon
+
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+COPY alembic.ini /app/alembic.ini
+COPY backend/__init__.py /app/backend/__init__.py
+COPY backend/alembic /app/backend/alembic
+COPY backend/app /app/backend/app
+COPY docs/runbooks /app/docs/runbooks
+
+RUN chown -R 10001:10001 /app
+USER 10001:10001
+
+EXPOSE 8000
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=3).read()"]
+
+CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]

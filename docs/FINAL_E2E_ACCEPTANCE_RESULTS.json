@@ -1,0 +1,43 @@
+{
+  "verdict": "ACCEPTED_WITH_LIMITATIONS",
+  "date": "2026-12-20",
+  "deployment_parity_achieved": true,
+  "image_parity": {
+    "auren-backend": { "previous": "2ff2a76db6c7", "new": "9c5e0e16c5a7" },
+    "auren-frontend": { "previous": "7ce94ad05d80", "new": "c605d5a4b48e" },
+    "recon-api": { "previous": "fc34f3312681", "new": "b1b882647ba1" },
+    "recon-worker": { "previous": "fc34f3312681", "new": "b1b882647ba1" }
+  },
+  "live_parity_validation": {
+    "shipment_retried_e2e": {
+      "status": "PASSED",
+      "merchant_reference": "AUR-2026-A9FEA4",
+      "correlation_id": "corr-parity-shp-a27bbde1",
+      "incident_id": "inc_e3de60e80aca",
+      "recovery_id": "rec_7082893817c6",
+      "execution_status": "COMPLETED",
+      "verification_status": "VERIFIED",
+      "projected_order_status": "SHIPPED",
+      "incident_status_after": "RESOLVED",
+      "consumer_lag_after": 0
+    },
+    "auren_atelier_recovery_ui": {
+      "status": "PASSED",
+      "page_errors": []
+    }
+  },
+  "regression_suites": {
+    "recon_backend_default": { "passed": 28, "skipped": 4 },
+    "recon_pg_concurrency_isolated": { "passed": 4, "failed": 0 },
+    "auren_backend_default": { "passed": 21, "skipped": 1 }
+  },
+  "llm_configuration": {
+    "llm_routing_enabled": false,
+    "openrouter_env_set": false,
+    "gemini_env_set": false,
+    "mode": "deterministic_fallback"
+  },
+  "remaining_limitations": [
+    "External LLM provider validation was not executed because RECON_LLM_ROUTING_ENABLED=false and no OPENROUTER_API_KEY or GEMINI_API_KEY is configured in the Podman deployment; deterministic fallback remains active."
+  ]
+}
