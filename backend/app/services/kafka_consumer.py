@@ -442,10 +442,9 @@ class ReconKafkaConsumer:
                 record.error_detail = None
                 db.commit()
                 return "COMPLETED"
-            except IntegrityError:
-                db.rollback()
-                return "DUPLICATE"
             except Exception:
+                # Never treat a handler IntegrityError (e.g. concurrent upsert race)
+                # as a duplicate event_id; roll back and raise for bounded retry/DLQ.
                 db.rollback()
                 raise
 

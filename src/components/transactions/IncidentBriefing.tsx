@@ -53,9 +53,16 @@ export function IncidentBriefing({
             diagnostic hypotheses.
           </p>
         </div>
-        <span className="font-mono text-[11px] text-[#777777]">
-          Confidence: {rca?.confidence_evidence_strength || findings.confidence_strength}
-        </span>
+        <div className="flex items-center gap-2">
+          {transaction.data_origin === "DEMO_SHOWCASE" ? (
+            <span className="border border-[#111111] bg-[#111111] px-2 py-0.5 font-mono text-[10px] font-medium text-white">
+              DEMO SHOWCASE
+            </span>
+          ) : null}
+          <span className="font-mono text-[11px] text-[#777777]">
+            Confidence: {rca?.confidence_evidence_strength || findings.confidence_strength}
+          </span>
+        </div>
       </div>
 
       {/* 1. What happened & business process affected */}
@@ -109,10 +116,23 @@ export function IncidentBriefing({
             <p className="text-[11px] font-medium uppercase tracking-wider text-[#777777]">
               Diagnostic hypothesis (why it happened)
             </p>
-            <span className="border border-[#D8D8D8] bg-white px-1.5 py-0.5 font-mono text-[10px] text-[#777777]">
-              {rca?.analysis_mode || "HYPOTHESIS"}
-            </span>
+            <div className="flex items-center gap-1.5">
+              {transaction.diagnosis_stale ? (
+                <span className="border border-[#111111] bg-[#111111] px-1.5 py-0.5 font-mono text-[10px] text-white">
+                  STALE DIAGNOSIS
+                </span>
+              ) : null}
+              <span className="border border-[#D8D8D8] bg-white px-1.5 py-0.5 font-mono text-[10px] text-[#777777]">
+                {rca?.analysis_mode || "HYPOTHESIS"}
+              </span>
+            </div>
           </div>
+          {transaction.diagnosis_stale ? (
+            <p className="mt-2 border border-[#111111] bg-[#F7F7F7] px-2.5 py-1.5 text-[11px] text-[#111111]">
+              Evidence changed after this diagnosis was generated. Re-evaluation is required before approval or execution.
+              {transaction.stale_reason ? ` (${transaction.stale_reason})` : ""}
+            </p>
+          ) : null}
           <p className="mt-3 text-xs leading-relaxed text-[#111111]">
             {rca?.primary_hypothesis || findings.root_cause_hypothesis}
           </p>
@@ -133,7 +153,54 @@ export function IncidentBriefing({
         </div>
       </div>
 
-      {/* 3. Compact Event Timeline */}
+      {/* 3. Operator Decision Recommendation */}
+      {rca?.decision_recommendation ? (
+        <div className="border-b border-[#D8D8D8] bg-[#F7F7F7]/50 px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-[#111111]">
+              Operator decision recommendation
+            </p>
+            <span className="border border-[#111111] bg-[#111111] px-2 py-0.5 font-mono text-[11px] font-medium text-white">
+              RECOMMENDED: {rca.decision_recommendation.recommended_decision}
+            </span>
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-[#111111]">
+            {rca.decision_recommendation.explanation}
+          </p>
+          <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
+            {rca.decision_recommendation.preconditions.length > 0 ? (
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wider text-[#777777]">
+                  Preconditions & safety checks
+                </p>
+                <ul className="mt-1 space-y-1">
+                  {rca.decision_recommendation.preconditions.map((item) => (
+                    <li key={item} className="text-[11px] text-[#111111]">
+                      • {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {rca.decision_recommendation.risks_of_proceeding.length > 0 ? (
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wider text-[#777777]">
+                  Risks of proceeding
+                </p>
+                <ul className="mt-1 space-y-1">
+                  {rca.decision_recommendation.risks_of_proceeding.map((item) => (
+                    <li key={item} className="text-[11px] text-[#777777]">
+                      — {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* 4. Compact Event Timeline */}
       <div className="px-5 py-3.5">
         <p className="text-[11px] font-medium uppercase tracking-wider text-[#777777]">
           Lifecycle timeline

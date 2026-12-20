@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
-import type { IncidentStatus } from "@/types/recon";
+import type { IncidentStatus, RecoveryPrecheckSummary } from "@/types/recon";
 
 interface ApprovalPanelProps {
   status: IncidentStatus;
   idempotencyReference: string;
+  prechecks?: RecoveryPrecheckSummary | null;
   isAuthenticated: boolean;
   isApproving: boolean;
   isRejecting: boolean;
@@ -16,6 +17,7 @@ interface ApprovalPanelProps {
 export function ApprovalPanel({
   status,
   idempotencyReference,
+  prechecks,
   isAuthenticated,
   isApproving,
   isRejecting,
@@ -35,6 +37,10 @@ export function ApprovalPanel({
   if (!canAct) {
     return null;
   }
+
+  const approvalBlockedByPrecheck = Boolean(prechecks && !prechecks.can_approve);
+  const visibleChecks =
+    prechecks?.checks.filter((c) => c.status !== "NOT APPLICABLE") ?? [];
 
   const handleConfirmReject = () => {
     if (!rejectReason.trim()) {
@@ -77,7 +83,12 @@ export function ApprovalPanel({
           </button>
           <button
             type="button"
-            disabled={!isAuthenticated || isApproving || isRejecting}
+            disabled={
+              !isAuthenticated ||
+              isApproving ||
+              isRejecting ||
+              approvalBlockedByPrecheck
+            }
             onClick={() => setApproveOpen(true)}
             className="w-full sm:w-auto border border-[#111111] bg-[#111111] px-5 py-2.5 text-xs font-medium text-white hover:bg-[#111111]/90 disabled:opacity-50"
           >
@@ -85,6 +96,56 @@ export function ApprovalPanel({
           </button>
         </div>
       </div>
+
+      {visibleChecks.length > 0 ? (
+        <div className="mt-4 border border-[#D8D8D8] bg-[#F7F7F7]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#D8D8D8] px-4 py-2.5">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-[#111111]">
+              Pre-execution safety validations
+            </span>
+            <span className="font-mono text-[11px] text-[#111111]">
+              Overall: {prechecks?.overall_status}
+            </span>
+          </div>
+          <div className="divide-y divide-[#D8D8D8] bg-white">
+            {visibleChecks.map((check) => (
+              <div
+                key={check.check_id}
+                className="flex flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-[#111111]">
+                    {check.name}
+                    {check.mandatory ? (
+                      <span className="ml-1.5 font-mono text-[10px] text-[#777777]">
+                        (mandatory)
+                      </span>
+                    ) : null}
+                  </p>
+                  <p className="text-[11px] text-[#777777]">{check.reason}</p>
+                </div>
+                <span
+                  className={`shrink-0 self-start border px-2 py-0.5 font-mono text-[10px] sm:self-center ${
+                    check.status === "PASS"
+                      ? "border-[#111111] bg-[#111111] text-white"
+                      : check.status === "FAIL"
+                        ? "border-[#111111] bg-white font-semibold text-[#111111]"
+                        : "border-[#D8D8D8] bg-[#F7F7F7] text-[#777777]"
+                  }`}
+                >
+                  {check.status}
+                </span>
+              </div>
+            ))}
+          </div>
+          {approvalBlockedByPrecheck ? (
+            <div className="border-t border-[#D8D8D8] bg-[#F7F7F7] px-4 py-2.5 text-xs text-[#111111]">
+              Approval is blocked because one or more mandatory safety
+              validations failed. Execution also re-validates all checks.
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {!isAuthenticated ? (
         <p className="mt-3 text-xs text-[#777777]">
@@ -101,8 +162,8 @@ export function ApprovalPanel({
       <ConfirmDialog
         open={approveOpen}
         onOpenChange={setApproveOpen}
-        title="Approve recovery execution"
-        description="Confirming will instruct the backend to execute the proposed recovery operation using the bound idempotency reference."
+        title="Approve recovery plan"
+        description="Confirming records your operator authorization on the backend. Execution requires a separate explicit step."
         confirmLabel="Confirm approval"
         isSubmitting={isApproving}
         onConfirm={() => {

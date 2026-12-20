@@ -43,6 +43,7 @@ def _enrich_transaction(db: Session, txn: Transaction) -> TransactionOut:
         order_status=orders[0].order_status if orders else "MISSING",
         issue_type=open_incident.incident_type if open_incident else "None",
         incident_status=open_incident.status if open_incident else "RECONCILED",
+        data_origin=txn.data_origin,
         created_at=txn.created_at,
         updated_at=txn.updated_at,
     )

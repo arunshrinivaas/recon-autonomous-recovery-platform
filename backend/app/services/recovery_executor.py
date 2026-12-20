@@ -20,6 +20,11 @@ from backend.app.services.auren_client import (
     AurenUnavailableError,
     auren_recovery_client,
 )
+from backend.app.services.evidence_freshness import (
+    compute_evidence_version,
+    compute_recovery_binding_hash,
+    is_diagnosis_stale,
+)
 from backend.app.services.observability import log_operational_event, metrics
 
 
@@ -90,6 +95,30 @@ class RecoveryExecutor:
             raise RecoveryError(409, "Recovery already executed.")
         if recovery.execution_status in ("AWAITING_MANUAL_INTERVENTION", "BLOCKED"):
             raise RecoveryError(409, "Recovery is blocked pending a newly validated recovery plan.")
+
+        parent_inc = self.db.get(Incident, recovery.incident_id)
+        parent_txn = self.db.get(Transaction, parent_inc.transaction_id) if parent_inc else None
+        if parent_inc and parent_txn:
+            stale, stale_reason = is_diagnosis_stale(
+                self.db, parent_txn, parent_inc, recovery=recovery
+            )
+            if stale:
+                raise RecoveryError(
+                    409,
+                    f"Cannot approve recovery: {stale_reason} Re-investigate before approving.",
+                )
+            try:
+                ev = json.loads(parent_inc.evidence_json or "{}")
+            except Exception:
+                ev = {}
+            cur_ver = compute_evidence_version(
+                self.db, parent_txn, parent_inc, recovery=recovery
+            )
+            ev["approved_evidence_version"] = cur_ver
+            ev["approved_recovery_binding"] = compute_recovery_binding_hash(
+                recovery, cur_ver
+            )
+            parent_inc.evidence_json = json.dumps(ev)
 
         now = utc_now()
         recovery.approval_status = "APPROVED"
@@ -200,6 +229,36 @@ class RecoveryExecutor:
         txn = self.db.get(Transaction, incident.transaction_id)
         if not txn:
             raise RecoveryError(404, "Parent transaction not found.")
+
+        stale, stale_reason = is_diagnosis_stale(
+            self.db, txn, incident, recovery=recovery
+        )
+        if stale:
+            raise RecoveryError(
+                409,
+                f"Evidence changed before execution: {stale_reason} Revalidation and renewed approval required.",
+            )
+        try:
+            inc_ev_exec = json.loads(incident.evidence_json or "{}")
+        except Exception:
+            inc_ev_exec = {}
+        current_ver = compute_evidence_version(
+            self.db, txn, incident, recovery=recovery
+        )
+        approved_ver = inc_ev_exec.get("approved_evidence_version")
+        if approved_ver and approved_ver != current_ver:
+            raise RecoveryError(
+                409,
+                "Underlying evidence changed after approval. Revalidation and renewed approval required before execution.",
+            )
+        approved_binding = inc_ev_exec.get("approved_recovery_binding")
+        if approved_binding and approved_binding != compute_recovery_binding_hash(
+            recovery, current_ver
+        ):
+            raise RecoveryError(
+                409,
+                "Recovery action or target changed after approval. Revalidation and renewed approval required before execution.",
+            )
 
         # Safety rules (Requirement 6 & Task 5.5 INR/Refund guards)
         if txn.payment_status == "REFUNDED":
@@ -460,6 +519,418 @@ class RecoveryExecutor:
 
         return validated, expected_paise
 
+    def _validate_auren_inventory_release_params(
+        self,
+        *,
+        envelope: dict,
+        payload: dict,
+        txn: Transaction,
+    ) -> tuple[str, int]:
+        """Require explicit, correlated variant_id and positive integer quantity (no guessed fallbacks)."""
+        if not txn.merchant_reference or not str(txn.merchant_reference).strip():
+            raise AurenClientError(
+                422,
+                "Cannot release AUREN inventory: merchant_reference is missing.",
+            )
+        variant_id = payload.get("variant_id")
+        if not isinstance(variant_id, str) or not variant_id.strip():
+            raise AurenClientError(
+                422,
+                "Cannot release AUREN inventory: explicit variant_id is missing from event payload.",
+            )
+        raw_qty = payload.get("requested_quantity")
+        if raw_qty is None:
+            raw_qty = payload.get("quantity")
+        if not isinstance(raw_qty, int) or isinstance(raw_qty, bool) or raw_qty <= 0:
+            raise AurenClientError(
+                422,
+                "Cannot release AUREN inventory: explicit positive integer quantity is missing from event payload.",
+            )
+        return variant_id.strip(), raw_qty
+
+    def evaluate_prechecks(self, recovery: Recovery | str) -> dict:
+        """Read-only evaluation of execution safety invariants without mutating state or calling AUREN."""
+        rec = self.db.get(Recovery, recovery) if isinstance(recovery, str) else recovery
+        if not rec:
+            raise RecoveryError(404, "Recovery record not found.")
+
+        now = utc_now()
+        checks: list[dict] = []
+
+        def _add(
+            check_id: str,
+            name: str,
+            description: str,
+            status: str,
+            reason: str,
+            *,
+            mandatory: bool = True,
+            blocks_approval: bool = True,
+            blocks_execution: bool = True,
+        ) -> None:
+            checks.append(
+                {
+                    "check_id": check_id,
+                    "name": name,
+                    "description": description,
+                    "status": status,
+                    "reason": reason,
+                    "mandatory": mandatory,
+                    "blocks_approval": blocks_approval,
+                    "blocks_execution": blocks_execution,
+                }
+            )
+
+        # 1. Blocked / manual intervention guard
+        if rec.execution_status in ("AWAITING_MANUAL_INTERVENTION", "BLOCKED"):
+            _add(
+                "not_blocked_manual",
+                "Recovery plan unblocked",
+                "Recovery must not be blocked awaiting manual intervention.",
+                "FAIL",
+                f"Execution is blocked ({rec.execution_status}) pending a newly validated recovery plan.",
+            )
+        else:
+            _add(
+                "not_blocked_manual",
+                "Recovery plan unblocked",
+                "Recovery must not be blocked awaiting manual intervention.",
+                "PASS",
+                f"Execution status is {rec.execution_status}.",
+            )
+
+        # 2. Parent incident & transaction presence
+        incident = self.db.get(Incident, rec.incident_id)
+        txn = self.db.get(Transaction, incident.transaction_id) if incident else None
+        if not incident or not txn:
+            _add(
+                "parent_records_present",
+                "Parent incident & transaction linked",
+                "Both parent incident and transaction must exist in RECON.",
+                "FAIL",
+                "Parent incident or transaction record is missing.",
+            )
+            return {
+                "recovery_id": rec.id,
+                "operation_type": rec.operation_type,
+                "target": rec.target,
+                "overall_status": "FAIL",
+                "can_approve": False,
+                "can_execute": False,
+                "evaluated_at": now,
+                "checks": checks,
+            }
+        _add(
+            "parent_records_present",
+            "Parent incident & transaction linked",
+            "Both parent incident and transaction must exist in RECON.",
+            "PASS",
+            f"Linked to incident {incident.id} and transaction {txn.merchant_reference}.",
+        )
+
+        # 2b. Evidence freshness check
+        stale, stale_reason = is_diagnosis_stale(self.db, txn, incident, recovery=rec)
+        if stale:
+            _add(
+                "evidence_freshness",
+                "Diagnosis matches current evidence",
+                "Investigation diagnosis must reflect the latest transaction and order evidence.",
+                "FAIL",
+                stale_reason,
+                mandatory=True,
+                blocks_approval=True,
+                blocks_execution=True,
+            )
+        else:
+            _add(
+                "evidence_freshness",
+                "Diagnosis matches current evidence",
+                "Investigation diagnosis must reflect the latest transaction and order evidence.",
+                "PASS",
+                stale_reason,
+                mandatory=True,
+                blocks_approval=True,
+                blocks_execution=True,
+            )
+
+        # 3. Payment not already refunded
+        if txn.payment_status == "REFUNDED":
+            _add(
+                "payment_not_refunded",
+                "Payment not refunded",
+                "Already refunded transactions cannot be recovered as paid orders.",
+                "FAIL",
+                "Transaction payment_status is REFUNDED.",
+            )
+        else:
+            _add(
+                "payment_not_refunded",
+                "Payment not refunded",
+                "Already refunded transactions cannot be recovered as paid orders.",
+                "PASS",
+                f"Payment status is {txn.payment_status}.",
+            )
+
+        # 4. Pending payment guard for RECONSTRUCT_ORDER
+        if rec.operation_type == "RECONSTRUCT_ORDER":
+            if txn.payment_status == "PENDING":
+                _add(
+                    "payment_settled_for_reconstruct",
+                    "Payment settled before order reconstruction",
+                    "Pending payments must not be reconstructed as settled orders.",
+                    "FAIL",
+                    "Payment status is PENDING.",
+                )
+            elif txn.payment_status == "SUCCEEDED":
+                _add(
+                    "payment_settled_for_reconstruct",
+                    "Payment settled before order reconstruction",
+                    "Pending payments must not be reconstructed as settled orders.",
+                    "PASS",
+                    f"Payment settled ({txn.amount} {txn.currency}).",
+                )
+            else:
+                _add(
+                    "payment_settled_for_reconstruct",
+                    "Payment settled before order reconstruction",
+                    "Pending payments must not be reconstructed as settled orders.",
+                    "WARNING",
+                    f"Payment status is {txn.payment_status}.",
+                    mandatory=False,
+                    blocks_approval=False,
+                    blocks_execution=False,
+                )
+        else:
+            _add(
+                "payment_settled_for_reconstruct",
+                "Payment settled before order reconstruction",
+                "Applicable only to RECONSTRUCT_ORDER.",
+                "NOT APPLICABLE",
+                f"Operation type is {rec.operation_type}.",
+                mandatory=False,
+                blocks_approval=False,
+                blocks_execution=False,
+            )
+
+        # 5. Currency consistency against existing orders
+        existing_orders = OrderRepository(self.db).find_matching_orders(
+            txn.provider_transaction_id, txn.merchant_reference, txn.idempotency_key
+        )
+        if rec.operation_type != "RECONCILE_RECORD":
+            if existing_orders and any(o.currency.upper() != txn.currency.upper() for o in existing_orders):
+                _add(
+                    "order_currency_consistency",
+                    "Order & payment currency match",
+                    "Currency mismatch blocks automatic recovery.",
+                    "FAIL",
+                    f"Currency mismatch ({txn.currency} vs {existing_orders[0].currency}).",
+                )
+            else:
+                _add(
+                    "order_currency_consistency",
+                    "Order & payment currency match",
+                    "Currency mismatch blocks automatic recovery.",
+                    "PASS",
+                    f"Currency consistent ({txn.currency}); {len(existing_orders)} existing order(s).",
+                )
+        else:
+            _add(
+                "order_currency_consistency",
+                "Order & payment currency match",
+                "RECONCILE_RECORD resolves currency mismatches.",
+                "NOT APPLICABLE",
+                "Operation reconciles existing order currency.",
+                mandatory=False,
+                blocks_approval=False,
+                blocks_execution=False,
+            )
+
+        # 6. Refund bounds for RETRY_REFUND
+        if rec.operation_type == "RETRY_REFUND":
+            from backend.app.models.indian_commerce import RefundRecord
+
+            refund_row = self.db.scalar(
+                select(RefundRecord).where(RefundRecord.transaction_id == txn.id)
+            )
+            if not refund_row:
+                _add(
+                    "refund_bounds_and_currency",
+                    "Refund amount & currency bounds",
+                    "Refund must not exceed captured transaction amount.",
+                    "NOT CHECKED",
+                    "No RefundRecord found in database to verify refund bounds.",
+                    mandatory=False,
+                    blocks_approval=False,
+                    blocks_execution=False,
+                )
+            elif Decimal(refund_row.refund_amount) > Decimal(txn.amount):
+                _add(
+                    "refund_bounds_and_currency",
+                    "Refund amount & currency bounds",
+                    "Refund must not exceed captured transaction amount.",
+                    "FAIL",
+                    f"Refund {refund_row.refund_amount} exceeds captured {txn.amount}.",
+                )
+            elif refund_row.currency.upper() != txn.currency.upper():
+                _add(
+                    "refund_bounds_and_currency",
+                    "Refund amount & currency bounds",
+                    "Refund currency must match transaction currency.",
+                    "FAIL",
+                    f"Refund currency {refund_row.currency} != {txn.currency}.",
+                )
+            else:
+                _add(
+                    "refund_bounds_and_currency",
+                    "Refund amount & currency bounds",
+                    "Refund must not exceed captured transaction amount.",
+                    "PASS",
+                    f"Refund {refund_row.refund_amount} {refund_row.currency} within captured {txn.amount} {txn.currency}.",
+                )
+        else:
+            _add(
+                "refund_bounds_and_currency",
+                "Refund amount & currency bounds",
+                "Applicable only to RETRY_REFUND.",
+                "NOT APPLICABLE",
+                f"Operation type is {rec.operation_type}.",
+                mandatory=False,
+                blocks_approval=False,
+                blocks_execution=False,
+            )
+
+        # 7. AUREN payload integrity checks (reusing exact execution validators)
+        is_auren = rec.target == "auren_commerce_api" or txn.data_origin == "AUREN"
+        try:
+            ev = json.loads(incident.evidence_json or "{}")
+        except Exception:
+            ev = {}
+        envelope = ev.get("auren_envelope") or {}
+        payload = envelope.get("payload") or {}
+
+        if is_auren and rec.operation_type == "RECONSTRUCT_ORDER":
+            try:
+                items, expected_paise = self._validate_auren_reconstruction_items(
+                    envelope=envelope, payload=payload, txn=txn
+                )
+                _add(
+                    "auren_reconstruction_payload",
+                    "AUREN order reconstruction context",
+                    "Original items, quantities, unit prices, and INR total must match captured payment.",
+                    "PASS",
+                    f"Validated {len(items)} item(s) totaling {expected_paise} paise ({txn.currency}).",
+                )
+            except AurenClientError as exc:
+                _add(
+                    "auren_reconstruction_payload",
+                    "AUREN order reconstruction context",
+                    "Original items, quantities, unit prices, and INR total must match captured payment.",
+                    "FAIL",
+                    exc.message,
+                )
+        elif is_auren and rec.operation_type == "RELEASE_INVENTORY":
+            try:
+                variant_id, qty = self._validate_auren_inventory_release_params(
+                    envelope=envelope, payload=payload, txn=txn
+                )
+                _add(
+                    "auren_inventory_release_params",
+                    "AUREN inventory release parameters",
+                    "Explicit correlated variant_id and positive integer quantity required (no guessed fallbacks).",
+                    "PASS",
+                    f"Validated variant_id={variant_id}, quantity={qty} for {txn.merchant_reference}.",
+                )
+            except AurenClientError as exc:
+                _add(
+                    "auren_inventory_release_params",
+                    "AUREN inventory release parameters",
+                    "Explicit correlated variant_id and positive integer quantity required (no guessed fallbacks).",
+                    "FAIL",
+                    exc.message,
+                )
+
+        # 8. Backend approval & TTL check (blocks execution, not initial approval)
+        if rec.approval_status == "REJECTED":
+            _add(
+                "approval_recorded_and_valid",
+                "Operator authorization valid",
+                "Recovery requires active, non-expired backend approval before execution.",
+                "FAIL",
+                "Recovery was rejected.",
+                mandatory=True,
+                blocks_approval=True,
+                blocks_execution=True,
+            )
+        elif rec.approval_status != "APPROVED":
+            _add(
+                "approval_recorded_and_valid",
+                "Operator authorization valid",
+                "Recovery requires active, non-expired backend approval before execution.",
+                "NOT CHECKED",
+                "Awaiting operator approval.",
+                mandatory=True,
+                blocks_approval=False,
+                blocks_execution=True,
+            )
+        elif rec.approval_expires_at:
+            expires = rec.approval_expires_at
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=now.tzinfo)
+            if now > expires:
+                _add(
+                    "approval_recorded_and_valid",
+                    "Operator authorization valid",
+                    "Recovery requires active, non-expired backend approval before execution.",
+                    "FAIL",
+                    "Approval has expired; re-approval is required.",
+                    mandatory=True,
+                    blocks_approval=False,
+                    blocks_execution=True,
+                )
+            else:
+                _add(
+                    "approval_recorded_and_valid",
+                    "Operator authorization valid",
+                    "Recovery requires active, non-expired backend approval before execution.",
+                    "PASS",
+                    f"Approved by {rec.approver_identity or 'operator'}.",
+                    mandatory=True,
+                    blocks_approval=False,
+                    blocks_execution=True,
+                )
+        else:
+            _add(
+                "approval_recorded_and_valid",
+                "Operator authorization valid",
+                "Recovery requires active, non-expired backend approval before execution.",
+                "PASS",
+                f"Approved by {rec.approver_identity or 'operator'}.",
+                mandatory=True,
+                blocks_approval=False,
+                blocks_execution=True,
+            )
+
+        has_fail = any(c["status"] == "FAIL" for c in checks)
+        has_warning = any(c["status"] in ("WARNING", "NOT CHECKED") for c in checks)
+        overall_status = "FAIL" if has_fail else ("WARNING" if has_warning else "PASS")
+        can_approve = rec.approval_status == "PENDING" and not any(
+            c["blocks_approval"] and c["status"] in ("FAIL", "NOT CHECKED") for c in checks
+        )
+        can_execute = not any(
+            c["blocks_execution"] and c["status"] in ("FAIL", "NOT CHECKED") for c in checks
+        )
+
+        return {
+            "recovery_id": rec.id,
+            "operation_type": rec.operation_type,
+            "target": rec.target,
+            "overall_status": overall_status,
+            "can_approve": can_approve,
+            "can_execute": can_execute,
+            "evaluated_at": now,
+            "checks": checks,
+        }
+
     def _execute_auren_recovery(
         self,
         recovery: Recovery,
@@ -500,11 +971,16 @@ class RecoveryExecutor:
             recovery.execution_result = f"AUREN reconstruct-order: {resp.get('status')} ({resp.get('order_id')})"
 
         elif recovery.operation_type == "RELEASE_INVENTORY":
+            variant_id, quantity = self._validate_auren_inventory_release_params(
+                envelope=envelope,
+                payload=payload,
+                txn=txn,
+            )
             resp = auren_recovery_client.release_inventory(
                 {
                     "merchant_reference": txn.merchant_reference,
-                    "variant_id": str(payload.get("variant_id") or envelope.get("aggregate_id") or "var_1"),
-                    "quantity": int(payload.get("requested_quantity") or 1),
+                    "variant_id": variant_id,
+                    "quantity": quantity,
                     "external_request_id": recovery.id,
                     "correlation_id": txn.correlation_id or txn.merchant_reference,
                 },

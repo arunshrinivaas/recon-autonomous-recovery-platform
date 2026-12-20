@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from backend.app.api.auth import rate_limit, require_permission
 from backend.app.database import get_db
 from backend.app.models.recovery import Recovery
-from backend.app.schemas.recovery import RecoveryOut
+from backend.app.schemas.recovery import RecoveryOut, RecoveryPrecheckSummaryOut
 from backend.app.services.recovery_executor import RecoveryError, RecoveryExecutor
 
 router = APIRouter(prefix="/api/recoveries", tags=["recoveries"])
@@ -20,12 +20,18 @@ class VerifyBody(BaseModel):
     external_confirmed: bool = False
 
 
-def _to_recovery_out(r: Recovery) -> RecoveryOut:
+def _to_recovery_out(r: Recovery, db: Session | None = None) -> RecoveryOut:
     out = RecoveryOut.model_validate(r)
     if r.incident:
         out.transaction_id = r.incident.transaction_id
         if r.incident.transaction:
             out.merchant_reference = r.incident.transaction.merchant_reference
+    if db is not None:
+        try:
+            prechecks = RecoveryExecutor(db).evaluate_prechecks(r)
+            out.prechecks = RecoveryPrecheckSummaryOut.model_validate(prechecks)
+        except RecoveryError:
+            out.prechecks = None
     return out
 
 
@@ -35,7 +41,23 @@ def list_recoveries(
     db: Session = Depends(get_db),
 ) -> list[RecoveryOut]:
     rows = db.scalars(select(Recovery).order_by(Recovery.created_at.desc())).all()
-    return [_to_recovery_out(r) for r in rows]
+    return [_to_recovery_out(r, db) for r in rows]
+
+
+@router.get("/{recovery_id}/prechecks", response_model=RecoveryPrecheckSummaryOut)
+def get_recovery_prechecks(
+    recovery_id: str,
+    operator: dict = Depends(require_permission("recovery:read")),
+    db: Session = Depends(get_db),
+) -> RecoveryPrecheckSummaryOut:
+    rec = db.get(Recovery, recovery_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Recovery record not found.")
+    try:
+        summary = RecoveryExecutor(db).evaluate_prechecks(rec)
+        return RecoveryPrecheckSummaryOut.model_validate(summary)
+    except RecoveryError as err:
+        raise HTTPException(status_code=err.status_code, detail=err.message) from err
 
 
 @router.post(

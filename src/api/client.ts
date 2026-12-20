@@ -8,13 +8,18 @@ import type {
   ApprovalRequest,
   AuthSession,
   BackendRecoveryRecord,
+  DemoRunReport,
+  DemoRunSnapshot,
   ExplainableRCA,
+  IncidentAuditResponse,
   IncidentStatus,
   ManualVerificationRequest,
   OverviewResponse,
   RecoveryActivityRecord,
+  RecoveryPrecheckSummary,
   RejectionRequest,
   SystemHealthResponse,
+  SystemNotificationsResponse,
   TransactionRecord,
   VerificationCheckStatus,
 } from "@/types/recon";
@@ -106,6 +111,7 @@ interface BackendTransactionOut {
   order_status: string;
   issue_type: string;
   incident_status: string;
+  data_origin?: string;
   created_at: string;
   updated_at: string;
 }
@@ -145,6 +151,8 @@ interface BackendTransactionDetailOut extends BackendTransactionOut {
   rca?: ExplainableRCA | null;
   agent_trace?: AgentTraceEntry[];
   recoveries?: BackendRecoveryRecord[];
+  diagnosis_stale?: boolean;
+  stale_reason?: string | null;
 }
 
 interface BackendDashboardSummary {
@@ -240,6 +248,7 @@ function mapBackendTransaction(
       raw.issue_type === "None" ? "Reconciled" : raw.issue_type.replace(/_/g, " "),
     detection_time: primaryIncident?.detected_at ?? raw.created_at,
     incident_status: mapIncidentStatus(raw.incident_status, primaryRecovery),
+    data_origin: raw.data_origin ?? "SYNTHETIC",
     verification_summary: {
       payment_provider_verification: {
         status: checkStatus(
@@ -324,8 +333,11 @@ function mapBackendTransaction(
     execution_report: executionReport,
     rca: detail?.rca ?? null,
     agent_trace: detail?.agent_trace ?? [],
+    incident_id: primaryIncident?.id ?? null,
     recovery_id: primaryRecovery?.id ?? null,
     backend_recovery: primaryRecovery,
+    diagnosis_stale: detail?.diagnosis_stale ?? false,
+    stale_reason: detail?.stale_reason ?? null,
   };
 }
 
@@ -435,8 +447,50 @@ export const reconApi = {
     return request("/api/system/analytics", {}, opts.token);
   },
 
-  async getSystemNotifications(opts: ClientOptions) {
-    return request("/api/system/notifications", {}, opts.token);
+  async getSystemNotifications(
+    opts: ClientOptions
+  ): Promise<SystemNotificationsResponse> {
+    if (opts.demoMode) {
+      return {
+        delivery_mode: "INTERNAL_RECORDED_ONLY",
+        external_delivery_enabled: false,
+        items: [],
+      };
+    }
+    return request<SystemNotificationsResponse>(
+      "/api/system/notifications?limit=15",
+      {},
+      opts.token
+    );
+  },
+
+  async getIncidentAudit(
+    incidentId: string,
+    opts: ClientOptions
+  ): Promise<IncidentAuditResponse> {
+    if (opts.demoMode) {
+      return {
+        incident_id: incidentId,
+        lifecycle_status: "AWAITING_APPROVAL",
+        items: [],
+      };
+    }
+    return request<IncidentAuditResponse>(
+      `/api/incidents/${incidentId}/audit`,
+      {},
+      opts.token
+    );
+  },
+
+  async getRecoveryPrechecks(
+    recoveryId: string,
+    opts: ClientOptions
+  ): Promise<RecoveryPrecheckSummary> {
+    return request<RecoveryPrecheckSummary>(
+      `/api/recoveries/${recoveryId}/prechecks`,
+      {},
+      opts.token
+    );
   },
 
   async runDemoScenario(opts: ClientOptions): Promise<void> {
@@ -474,6 +528,79 @@ export const reconApi = {
 
   async resetSynthetic(opts: ClientOptions): Promise<void> {
     await request("/api/synthetic/reset", { method: "POST" }, opts.token);
+  },
+
+  async startDemoRun(
+    payload: { duration_minutes: number; target_transactions: number; incident_scenarios_target: number },
+    opts: ClientOptions
+  ): Promise<DemoRunSnapshot> {
+    return request<DemoRunSnapshot>(
+      "/api/demo/runs/start",
+      { method: "POST", body: JSON.stringify(payload) },
+      opts.token
+    );
+  },
+
+  async stopDemoRun(
+    runId: string,
+    opts: ClientOptions,
+    emergency = false
+  ): Promise<DemoRunSnapshot> {
+    const path = emergency
+      ? `/api/demo/runs/${encodeURIComponent(runId)}/emergency-stop`
+      : `/api/demo/runs/${encodeURIComponent(runId)}/stop`;
+    return request<DemoRunSnapshot>(path, { method: "POST" }, opts.token);
+  },
+
+  async getCurrentDemoRun(
+    opts: ClientOptions
+  ): Promise<{ active: boolean; run: DemoRunSnapshot | null }> {
+    return request<{ active: boolean; run: DemoRunSnapshot | null }>(
+      "/api/demo/runs/current",
+      {},
+      opts.token
+    );
+  },
+
+  async getDemoRunReport(
+    runId: string,
+    opts: ClientOptions
+  ): Promise<DemoRunReport> {
+    return request<DemoRunReport>(
+      `/api/demo/runs/${encodeURIComponent(runId)}/report`,
+      {},
+      opts.token
+    );
+  },
+
+  async getShowcaseStatus(
+    opts: ClientOptions
+  ): Promise<{ count: number; transaction_ids: string[] }> {
+    return request<{ count: number; transaction_ids: string[] }>(
+      "/api/demo/showcase/status",
+      {},
+      opts.token
+    );
+  },
+
+  async seedShowcasePack(
+    opts: ClientOptions
+  ): Promise<{ seeded: number; already_present: number; total_showcase_scenarios: number }> {
+    return request(
+      "/api/demo/showcase/seed",
+      { method: "POST" },
+      opts.token
+    );
+  },
+
+  async resetShowcasePack(
+    opts: ClientOptions
+  ): Promise<{ removed_transactions: number; triggered_by: string }> {
+    return request(
+      "/api/demo/showcase/reset",
+      { method: "POST" },
+      opts.token
+    );
   },
 
   async getOverview(opts: ClientOptions): Promise<OverviewResponse> {
@@ -548,11 +675,6 @@ export const reconApi = {
     }
     await request(
       `/api/recoveries/${encodeURIComponent(recoveryId)}/approve`,
-      { method: "POST" },
-      opts.token
-    );
-    await request(
-      `/api/recoveries/${encodeURIComponent(recoveryId)}/execute`,
       { method: "POST" },
       opts.token
     );

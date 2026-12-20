@@ -13,7 +13,7 @@ from backend.app.database import get_db
 from backend.app.models.incident import Incident
 from backend.app.models.recovery import Recovery
 from backend.app.repositories.transaction_repository import TransactionRepository
-from backend.app.schemas.recovery import RecoveryOut
+from backend.app.schemas.recovery import RecoveryOut, RecoveryPrecheckSummaryOut
 from backend.app.schemas.transaction import (
     IncidentBrief,
     OrderSummary,
@@ -22,8 +22,11 @@ from backend.app.schemas.transaction import (
     TransactionListOut,
     TransactionOut,
 )
+from backend.app.services.demo_showcase import derive_decision_recommendation
+from backend.app.services.evidence_freshness import is_diagnosis_stale
 from backend.app.services.outbox_service import OutboxService
 from backend.app.services.reconciliation_engine import ReconciliationEngine
+from backend.app.services.recovery_executor import RecoveryError, RecoveryExecutor
 from backend.app.services.transaction_service import TransactionService
 
 router = APIRouter(prefix="/api/transactions", tags=["transactions"])
@@ -134,7 +137,16 @@ def get_transaction(
         rec_rows = db.scalars(
             select(Recovery).where(Recovery.incident_id == primary_inc.id)
         ).all()
-        recoveries = [RecoveryOut.model_validate(r).model_dump() for r in rec_rows]
+        executor = RecoveryExecutor(db)
+        for r in rec_rows:
+            rec_out = RecoveryOut.model_validate(r)
+            try:
+                rec_out.prechecks = RecoveryPrecheckSummaryOut.model_validate(
+                    executor.evaluate_prechecks(r)
+                )
+            except RecoveryError:
+                rec_out.prechecks = None
+            recoveries.append(rec_out.model_dump(mode="json"))
 
     detail = TransactionDetailOut(
         **base.model_dump(),
@@ -147,6 +159,28 @@ def get_transaction(
     detail["rca"] = rca
     detail["agent_trace"] = agent_trace
     detail["recoveries"] = recoveries
+    if primary_inc:
+        stale, stale_reason = is_diagnosis_stale(db, txn, primary_inc)
+        detail["diagnosis_stale"] = stale
+        detail["stale_reason"] = stale_reason if stale else None
+        if rca is not None and not rca.get("decision_recommendation"):
+            primary_rec = recoveries[0] if recoveries else {}
+            rca["decision_recommendation"] = derive_decision_recommendation(
+                incident_type=primary_inc.incident_type,
+                payment_status=txn.payment_status,
+                order_status=base.order_status,
+                operation_type=str(primary_rec.get("operation_type") or ""),
+                is_stale=stale,
+                currency_mismatch=bool(
+                    outcome.match.matched_orders
+                    and outcome.match.matched_orders[0].currency != txn.currency
+                ),
+                missing_evidence=list(rca.get("missing_evidence") or []),
+            )
+            detail["rca"] = rca
+    else:
+        detail["diagnosis_stale"] = False
+        detail["stale_reason"] = None
     return detail
 
 

@@ -322,9 +322,9 @@ def test_five_canonical_agentic_investigation_scenarios_and_safety(
     rec5 = db_session.scalar(select(Recovery).where(Recovery.incident_id == inc5.id))
     assert rec5 is not None and rec5.approval_status == "PENDING"
     # Verify REFUNDED payment cannot be recovered
+    ex.approve(rec5, approver_identity="lead@recon.in")
     t5.payment_status = "REFUNDED"
     db_session.commit()
-    ex.approve(rec5, approver_identity="lead@recon.in")
     with pytest.raises(RecoveryError) as exc_ref:
         ex.execute(rec5, actor="ops@recon.in")
     assert exc_ref.value.status_code == 409

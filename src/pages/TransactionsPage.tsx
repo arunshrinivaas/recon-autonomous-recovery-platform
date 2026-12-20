@@ -10,7 +10,7 @@ import {
   LoadingState,
 } from "@/components/ui/StatePanels";
 import { useRecon } from "@/context/ReconContext";
-import { cn } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import type { IncidentStatus } from "@/types/recon";
 
 const FILTERS: { label: string; value: "all" | IncidentStatus }[] = [
@@ -43,11 +43,15 @@ export function TransactionsPage() {
     }
   }, [initialStatus]);
 
-  const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
-    queryKey: ["transactions", demoMode, session?.token],
-    queryFn: () =>
-      reconApi.getTransactions({ token: session?.token ?? null, demoMode }),
-  });
+  const { data, isLoading, isError, error, refetch, isFetching, dataUpdatedAt } =
+    useQuery({
+      queryKey: ["transactions", demoMode, session?.token],
+      queryFn: () =>
+        reconApi.getTransactions({ token: session?.token ?? null, demoMode }),
+      refetchInterval: 10_000,
+      refetchIntervalInBackground: false,
+      retry: 1,
+    });
 
   const filtered = useMemo(() => {
     if (!data) return [];
@@ -68,6 +72,9 @@ export function TransactionsPage() {
           </h1>
           <p className="mt-1 text-xs text-[#777777]">
             Inspect reconciliation discrepancies and recovery states.
+            {dataUpdatedAt
+              ? ` · Last updated ${formatTimestamp(new Date(dataUpdatedAt).toISOString())}`
+              : ""}
           </p>
         </div>
 

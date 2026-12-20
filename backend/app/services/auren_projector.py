@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.agents.orchestrator import orchestrator
@@ -18,6 +19,10 @@ from backend.app.models.recovery import Recovery
 from backend.app.models.telemetry import ApplicationLog, KafkaEvent
 from backend.app.models.transaction import Transaction
 from backend.app.services.anomaly_detector import DetectedAnomaly
+from backend.app.services.evidence_freshness import (
+    compute_evidence_version,
+    refresh_unresolved_incidents_on_evidence_change,
+)
 from backend.app.services.incident_service import UNRESOLVED_STATUSES, IncidentService
 from backend.app.services.reconciliation_engine import ReconciliationEngine
 
@@ -64,7 +69,7 @@ def _upsert_correlation_state(
     now = utc_now()
     if not row:
         first_seen = occurred_at or now
-        row = AurenCorrelationState(
+        candidate = AurenCorrelationState(
             id=f"acor_{uuid.uuid4().hex[:12]}",
             merchant_reference=mref,
             correlation_id=corr_id,
@@ -77,8 +82,17 @@ def _upsert_correlation_state(
             resolution_state=resolution_state or "OPEN",
             updated_at=now,
         )
-        db.add(row)
-    else:
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            row = candidate
+        except IntegrityError:
+            row = db.scalar(stmt)
+            if not row:
+                raise
+
+    if row is not None and row.id != getattr(locals().get("candidate"), "id", None):
         if txn_id:
             row.transaction_id = txn_id
         if corr_id:
@@ -103,8 +117,7 @@ def _upsert_correlation_state(
         if row.resolution_state not in ("INCIDENT_RAISED", "RECONCILED", "CLOSED"):
             row.resolution_state = "AWAITING_ORDER"
             if row.deadline_at is None:
-                base_dt = occurred_at or row.first_seen_at or now
-                row.deadline_at = base_dt + timedelta(seconds=max(0, grace_seconds))
+                row.deadline_at = now + timedelta(seconds=max(0, grace_seconds))
     elif row.payment_state in ("INITIATED", "PENDING"):
         if row.resolution_state == "OPEN":
             row.deadline_at = None
@@ -117,6 +130,7 @@ def evaluate_expired_auren_correlations(
     db: Session,
     *,
     orchestrator_inst=None,
+    consumer_lag: int | None = None,
 ) -> int:
     """Evaluate AUREN correlation rows whose grace deadline has expired without an order."""
     now = utc_now()
@@ -164,6 +178,20 @@ def evaluate_expired_auren_correlations(
             # Never treat PENDING as FAILED
             corr.resolution_state = "OPEN"
             corr.deadline_at = None
+            continue
+
+        # Defer MISSING_ORDER if Kafka consumer still has unprocessed lag (up to 60s max cap)
+        first_seen = corr.first_seen_at
+        if first_seen.tzinfo is None:
+            first_seen = first_seen.replace(tzinfo=now.tzinfo)
+        if (
+            consumer_lag is not None
+            and consumer_lag > 0
+            and (now - first_seen) < timedelta(seconds=60)
+        ):
+            corr.deadline_at = now + timedelta(
+                seconds=max(5, int(settings.auren_missing_order_grace_seconds or 5))
+            )
             continue
 
         inc_svc = IncidentService(db)
@@ -336,23 +364,31 @@ def _ensure_auren_recovery_target(
             rec.proposed_action = proposed_action
         rec.updated_at = utc_now()
     else:
-        db.add(
-            Recovery(
-                id=f"rec_{uuid.uuid4().hex[:12]}",
-                incident_id=incident.id,
-                idempotency_key=f"idem_auren_{incident.id}",
-                proposed_action=proposed_action,
-                operation_type=operation_type,
-                target="auren_commerce_api",
-                reason=incident.description,
-                expected_result="Verified state via AUREN internal recovery API",
-                risk=risk,
-                approval_status="PENDING",
-                execution_status="NOT_STARTED",
-                verification_status="PENDING",
-            )
+        rec = Recovery(
+            id=f"rec_{uuid.uuid4().hex[:12]}",
+            incident_id=incident.id,
+            idempotency_key=f"idem_auren_{incident.id}",
+            proposed_action=proposed_action,
+            operation_type=operation_type,
+            target="auren_commerce_api",
+            reason=incident.description,
+            expected_result="Verified state via AUREN internal recovery API",
+            risk=risk,
+            approval_status="PENDING",
+            execution_status="NOT_STARTED",
+            verification_status="PENDING",
         )
+        db.add(rec)
         incident.status = "AWAITING_APPROVAL"
+    db.flush()
+    txn = db.get(Transaction, incident.transaction_id)
+    if txn:
+        ev["evidence_version"] = compute_evidence_version(
+            db, txn, incident, recovery=rec
+        )
+        ev["diagnosis_stale"] = False
+        ev["stale_reason"] = None
+        incident.evidence_json = json.dumps(ev)
 
 
 def _record_contradictory_payment_evidence(
@@ -451,6 +487,55 @@ def _record_contradictory_payment_evidence(
     }
 
 
+def _get_or_create_auren_transaction(
+    db: Session,
+    *,
+    auren_txn_id: str,
+    prov_txn_id: str,
+    mref: str,
+    corr_id: str,
+    amount_inr: Decimal,
+    currency: str,
+    payment_status: str,
+    occurred_at: datetime,
+) -> tuple[Transaction, bool]:
+    """Savepoint-safe lookup/insert for AUREN transactions under concurrent event projection."""
+    existing = db.scalar(
+        select(Transaction).where(Transaction.provider_transaction_id == prov_txn_id)
+    )
+    if existing:
+        return existing, False
+
+    candidate = Transaction(
+        id=auren_txn_id,
+        provider_transaction_id=prov_txn_id,
+        merchant_reference=mref,
+        correlation_id=corr_id,
+        amount=amount_inr,
+        currency=currency,
+        payment_status=payment_status,
+        payment_method="SIMULATED",
+        gateway_name="AUREN-SIM",
+        psp_bank="AUREN-SIM",
+        is_synthetic=False,
+        data_origin="AUREN",
+        created_at=occurred_at,
+        updated_at=utc_now(),
+    )
+    try:
+        with db.begin_nested():
+            db.add(candidate)
+            db.flush()
+        return candidate, True
+    except IntegrityError:
+        existing = db.scalar(
+            select(Transaction).where(Transaction.provider_transaction_id == prov_txn_id)
+        )
+        if not existing:
+            raise
+        return existing, False
+
+
 def project_auren_event(
     db: Session,
     envelope: dict,
@@ -498,28 +583,18 @@ def project_auren_event(
     )
 
     if event_type in ("payment.initiated", "payment.pending"):
-        txn = db.scalar(
-            select(Transaction).where(Transaction.provider_transaction_id == prov_txn_id)
+        txn, created = _get_or_create_auren_transaction(
+            db,
+            auren_txn_id=auren_txn_id,
+            prov_txn_id=prov_txn_id,
+            mref=mref,
+            corr_id=corr_id,
+            amount_inr=amount_inr,
+            currency=currency,
+            payment_status="PENDING",
+            occurred_at=occurred_at,
         )
-        if not txn:
-            txn = Transaction(
-                id=auren_txn_id,
-                provider_transaction_id=prov_txn_id,
-                merchant_reference=mref,
-                correlation_id=corr_id,
-                amount=amount_inr,
-                currency=currency,
-                payment_status="PENDING",
-                payment_method="SIMULATED",
-                gateway_name="AUREN-SIM",
-                psp_bank="AUREN-SIM",
-                is_synthetic=False,
-                data_origin="AUREN",
-                created_at=occurred_at,
-                updated_at=utc_now(),
-            )
-            db.add(txn)
-            db.flush()
+        if created:
             _record_kafka_telemetry(db, envelope=envelope, topic=topic, txn_id=txn.id, order_id=envelope.get("order_id") or payload.get("order_id"))
             _upsert_correlation_state(
                 db,
@@ -547,29 +622,18 @@ def project_auren_event(
 
     if event_type in ("payment.succeeded", "payment.failed"):
         target_status = "SUCCEEDED" if event_type == "payment.succeeded" else "FAILED"
-        txn = db.scalar(
-            select(Transaction).where(Transaction.provider_transaction_id == prov_txn_id)
+        txn, created = _get_or_create_auren_transaction(
+            db,
+            auren_txn_id=auren_txn_id,
+            prov_txn_id=prov_txn_id,
+            mref=mref,
+            corr_id=corr_id,
+            amount_inr=amount_inr,
+            currency=currency,
+            payment_status=target_status,
+            occurred_at=occurred_at,
         )
-        if not txn:
-            txn = Transaction(
-                id=auren_txn_id,
-                provider_transaction_id=prov_txn_id,
-                merchant_reference=mref,
-                correlation_id=corr_id,
-                amount=amount_inr,
-                currency=currency,
-                payment_status=target_status,
-                payment_method="SIMULATED",
-                gateway_name="AUREN-SIM",
-                psp_bank="AUREN-SIM",
-                is_synthetic=False,
-                data_origin="AUREN",
-                created_at=occurred_at,
-                updated_at=utc_now(),
-            )
-            db.add(txn)
-            db.flush()
-        else:
+        if not created:
             cur = txn.payment_status.upper()
             if cur == target_status:
                 # Rules 3 & 4: SUCCEEDED -> SUCCEEDED or FAILED -> FAILED (idempotent)
@@ -583,6 +647,12 @@ def project_auren_event(
                 txn.currency = currency
                 txn.correlation_id = corr_id
                 txn.updated_at = utc_now()
+                refresh_unresolved_incidents_on_evidence_change(
+                    db,
+                    txn,
+                    envelope=envelope,
+                    orchestrator_inst=orchestrator,
+                )
             elif cur in ("SUCCEEDED", "FAILED") and cur != target_status:
                 # Rules 5 & 6: SUCCEEDED -> FAILED or FAILED -> SUCCEEDED -> do NOT overwrite; record contradiction
                 _record_kafka_telemetry(db, envelope=envelope, topic=topic, txn_id=txn.id, order_id=payload.get("order_id"))
@@ -666,45 +736,38 @@ def project_auren_event(
         auren_ord_id = f"auren_ord_{raw_ord_id}"[:64]
         existing_ord = db.get(Order, auren_ord_id)
         if not existing_ord:
-            db.add(
-                Order(
-                    id=auren_ord_id,
-                    merchant_reference=mref,
-                    provider_transaction_id=prov_txn_id,
-                    correlation_id=corr_id,
-                    amount=amount_inr,
-                    currency=currency,
-                    order_status=str(payload.get("order_status") or "CONFIRMED"),
-                    is_synthetic=False,
-                    data_origin="AUREN",
-                    created_at=occurred_at,
-                )
-            )
-            db.flush()
+            try:
+                with db.begin_nested():
+                    db.add(
+                        Order(
+                            id=auren_ord_id,
+                            merchant_reference=mref,
+                            provider_transaction_id=prov_txn_id,
+                            correlation_id=corr_id,
+                            amount=amount_inr,
+                            currency=currency,
+                            order_status=str(payload.get("order_status") or "CONFIRMED"),
+                            is_synthetic=False,
+                            data_origin="AUREN",
+                            created_at=occurred_at,
+                        )
+                    )
+                    db.flush()
+            except IntegrityError:
+                existing_ord = db.get(Order, auren_ord_id)
 
-        txn = db.scalar(
-            select(Transaction).where(Transaction.provider_transaction_id == prov_txn_id)
+        txn, created = _get_or_create_auren_transaction(
+            db,
+            auren_txn_id=auren_txn_id,
+            prov_txn_id=prov_txn_id,
+            mref=mref,
+            corr_id=corr_id,
+            amount_inr=amount_inr,
+            currency=currency,
+            payment_status="PENDING",
+            occurred_at=occurred_at,
         )
-        if not txn:
-            # Out-of-order: order.created arrived before payment.succeeded -> create PENDING placeholder
-            txn = Transaction(
-                id=auren_txn_id,
-                provider_transaction_id=prov_txn_id,
-                merchant_reference=mref,
-                correlation_id=corr_id,
-                amount=amount_inr,
-                currency=currency,
-                payment_status="PENDING",
-                payment_method="SIMULATED",
-                gateway_name="AUREN-SIM",
-                psp_bank="AUREN-SIM",
-                is_synthetic=False,
-                data_origin="AUREN",
-                created_at=occurred_at,
-                updated_at=utc_now(),
-            )
-            db.add(txn)
-            db.flush()
+        if created:
             _record_kafka_telemetry(db, envelope=envelope, topic=topic, txn_id=txn.id, order_id=auren_ord_id)
             _upsert_correlation_state(
                 db,
@@ -841,6 +904,9 @@ def project_auren_event(
             )
             if is_new or not inc.rca_json:
                 orchestrator.investigate(db, inc)
+            if txn.payment_status.upper() == "PENDING":
+                inc.status = "INVESTIGATING"
+                inc.updated_at = utc_now()
         _upsert_correlation_state(
             db,
             mref=mref,

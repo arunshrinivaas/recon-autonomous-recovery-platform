@@ -471,6 +471,10 @@ def test_recovery_safety_controls_remain_enforced(isolated_db, monkeypatch):
         executor.execute(rec_cur, actor="op@recon.io")
     # Even after approval, currency mismatch blocks financial/order recovery
     rec_cur.operation_type = "RECONSTRUCT_ORDER"
+    from backend.app.services.evidence_freshness import compute_evidence_version
+    ev_cur = json.loads(inc_cur.evidence_json or "{}")
+    ev_cur["evidence_version"] = compute_evidence_version(db, txn_cur, inc_cur, recovery=rec_cur)
+    inc_cur.evidence_json = json.dumps(ev_cur)
     db.commit()
     executor.approve(rec_cur, approver_identity="admin@recon.io")
     with pytest.raises(RecoveryError, match="[Cc]urrency"):

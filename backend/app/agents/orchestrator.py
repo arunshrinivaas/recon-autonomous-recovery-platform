@@ -40,6 +40,7 @@ from backend.app.models.incident import Incident
 from backend.app.models.recovery import Recovery
 from backend.app.models.telemetry import KafkaEvent
 from backend.app.models.transaction import Transaction
+from backend.app.services.evidence_freshness import compute_evidence_version
 from backend.app.services.model_gateway import model_gateway
 from backend.app.services.observability import log_operational_event, metrics
 
@@ -743,6 +744,22 @@ class InvestigationOrchestrator:
         }
 
         inv_t0 = time.perf_counter()
+        if incident.status == "OPEN":
+            incident.status = "INVESTIGATING"
+            incident.updated_at = utc_now()
+            db.add(
+                AuditLog(
+                    id=f"aud_{uuid.uuid4().hex[:12]}",
+                    incident_id=incident.id,
+                    actor=root_orchestrator_adk.name,
+                    action="INVESTIGATION_STARTED",
+                    details_json=json.dumps({"incident_type": incident.incident_type}),
+                    created_at=utc_now(),
+                )
+            )
+            db.commit()
+            db.refresh(incident)
+
         can_adk, skip_reason = self._can_attempt_adk_live()
         if can_adk:
             rca, model_telemetry, mcp_telemetry = self._investigate_with_adk_runner(
@@ -796,17 +813,24 @@ class InvestigationOrchestrator:
                 "error": rag_data.get("error"),
             }
 
-        inc_ev["model_telemetry"] = model_telemetry
-        incident.evidence_json = json.dumps(inc_ev)
-        incident.rca_json = rca.model_dump_json()
-        incident.agent_trace_json = json.dumps(ctx.agent_trace)
         if incident.incident_type == "PAYMENT_STATE_CONTRADICTION":
             incident.status = "INVESTIGATING"
             incident.updated_at = utc_now()
+            rec_for_ver = None
         else:
             incident.status = "AWAITING_APPROVAL"
             incident.updated_at = utc_now()
-            self._ensure_recovery_plan(db, incident, ctx, rca)
+            rec_for_ver = self._ensure_recovery_plan(db, incident, ctx, rca)
+
+        inc_ev["model_telemetry"] = model_telemetry
+        inc_ev["diagnosis_stale"] = False
+        inc_ev["stale_reason"] = None
+        inc_ev["evidence_version"] = compute_evidence_version(
+            db, txn, incident, recovery=rec_for_ver
+        )
+        incident.evidence_json = json.dumps(inc_ev)
+        incident.rca_json = rca.model_dump_json()
+        incident.agent_trace_json = json.dumps(ctx.agent_trace)
 
         db.add(
             AuditLog(
@@ -1314,17 +1338,25 @@ class InvestigationOrchestrator:
         if existing:
             return existing
 
+        txn = db.get(Transaction, incident.transaction_id)
+        is_auren = bool(txn and txn.data_origin == "AUREN")
         db_info = ctx.shared_evidence.get("database", {})
         refunds = db_info.get("refunds", [])
         if refunds and any(r.get("status") == "FAILED" for r in refunds):
-            op_type, target, risk, perm = ("RETRY_REFUND", "payment_gateway", "HIGH", "recovery:refund_approve")
+            op_type, target, risk, perm = ("RETRY_REFUND", "payment_gateway", "HIGH", "recovery:approve")
+        elif ctx.payment_status.upper() == "PENDING" or incident.incident_type == "PENDING_PAYMENT":
+            op_type, target, risk, perm = ("MONITOR_PENDING", "payment_gateway", "LOW", "recovery:read")
+        elif incident.incident_type in ("MISSING_ORDER", "ORDER_CREATION_FAILED") and ctx.payment_status.upper() == "SUCCEEDED":
+            op_type = "RECONSTRUCT_ORDER"
+            target = "auren_commerce_api" if is_auren else "orders_db"
+            risk, perm = ("MEDIUM", "recovery:execute")
         elif "kafka" in rca.primary_hypothesis.lower() or "outbox" in rca.primary_hypothesis.lower() or "notification" in rca.primary_hypothesis.lower():
             op_type, target, risk, perm = ("RETRY_DOWNSTREAM", "kafka_bus", "MEDIUM", "recovery:execute")
         else:
             op_map = {
-                "MISSING_ORDER": ("RECONSTRUCT_ORDER", "orders_db", "MEDIUM", "recovery:execute"),
+                "MISSING_ORDER": ("RECONSTRUCT_ORDER", "auren_commerce_api" if is_auren else "orders_db", "MEDIUM", "recovery:execute"),
                 "PENDING_PAYMENT": ("MONITOR_PENDING", "payment_gateway", "LOW", "recovery:read"),
-                "DUPLICATE_REFERENCE": ("RECOMMEND_REFUND", "payment_gateway", "HIGH", "recovery:refund_approve"),
+                "DUPLICATE_REFERENCE": ("RECOMMEND_REFUND", "payment_gateway", "HIGH", "recovery:approve"),
                 "AMOUNT_MISMATCH": ("RECONCILE_RECORD", "orders_db", "MEDIUM", "recovery:execute"),
                 "CURRENCY_MISMATCH": ("RECONCILE_RECORD", "orders_db", "HIGH", "recovery:execute"),
                 "UNKNOWN_STATE": ("RETRY_DOWNSTREAM", "kafka_bus", "MEDIUM", "recovery:execute"),

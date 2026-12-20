@@ -4,6 +4,28 @@ from pydantic import BaseModel, ConfigDict
 from backend.app.schemas.transaction import TransactionOut
 
 
+class PrecheckItemOut(BaseModel):
+    check_id: str
+    name: str
+    description: str
+    status: str  # PASS | FAIL | WARNING | NOT CHECKED | NOT APPLICABLE
+    reason: str
+    mandatory: bool
+    blocks_approval: bool
+    blocks_execution: bool
+
+
+class RecoveryPrecheckSummaryOut(BaseModel):
+    recovery_id: str
+    operation_type: str
+    target: str
+    overall_status: str  # PASS | FAIL | WARNING
+    can_approve: bool
+    can_execute: bool
+    evaluated_at: datetime
+    checks: list[PrecheckItemOut]
+
+
 class RecoveryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -30,6 +52,7 @@ class RecoveryOut(BaseModel):
     checkpoint_json: str | None = None
     before_state_json: str | None = None
     after_state_json: str | None = None
+    prechecks: RecoveryPrecheckSummaryOut | None = None
     created_at: datetime
     updated_at: datetime
 

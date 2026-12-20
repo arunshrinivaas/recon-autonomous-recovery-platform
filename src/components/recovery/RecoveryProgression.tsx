@@ -16,6 +16,7 @@ interface BackendRecoveryState {
   approval_status: string;
   execution_status: string;
   verification_status: string;
+  target?: string;
 }
 
 interface RecoveryProgressionProps {
@@ -85,6 +86,7 @@ export function RecoveryProgression({
     (execStatus === "NOT_STARTED" || execStatus === "FAILED");
 
   const isExternalAuren =
+    backendRecovery?.target === "auren_commerce_api" ||
     recommendation.idempotency_reference.includes("auren") ||
     recommendation.proposed_operation.toLowerCase().includes("auren");
 

@@ -115,7 +115,17 @@ class ContinuousMonitorWorker:
                     kafka_ok = bool(kafka_publisher.kafka_connected)
 
                 with database.SessionLocal() as db:
-                    evaluate_expired_auren_correlations(db, orchestrator_inst=orchestrator)
+                    inc_lag = next(
+                        (
+                            c.get("lag")
+                            for c in consumers_health
+                            if c.get("consumer_group") == "recon-incident-investigation"
+                        ),
+                        None,
+                    )
+                    evaluate_expired_auren_correlations(
+                        db, orchestrator_inst=orchestrator, consumer_lag=inc_lag
+                    )
 
                     if settings.event_bus_mode != "kafka":
                         outbox = OutboxService(db)

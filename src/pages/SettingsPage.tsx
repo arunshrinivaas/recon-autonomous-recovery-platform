@@ -11,10 +11,74 @@ export function SettingsPage() {
   const opts = { token: session?.token ?? null, demoMode };
   const [profile, setProfile] = useState<"DEVELOPMENT" | "DEMONSTRATION" | "STRESS">("DEVELOPMENT");
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [demoDurationMin, setDemoDurationMin] = useState<number>(10);
+  const [demoTargetTxns, setDemoTargetTxns] = useState<number>(1500);
+  const [reportRunId, setReportRunId] = useState<string | null>(null);
 
   const healthQuery = useQuery({
     queryKey: ["system-health", demoMode, session?.token],
     queryFn: () => reconApi.getSystemHealth(opts),
+  });
+
+  const demoRunQuery = useQuery({
+    queryKey: ["demo-run-current", demoMode, session?.token],
+    queryFn: () => reconApi.getCurrentDemoRun(opts),
+    enabled: !demoMode,
+    refetchInterval: (q) => (q.state.data?.active ? 2000 : false),
+    retry: 1,
+  });
+
+  const demoReportQuery = useQuery({
+    queryKey: ["demo-run-report", reportRunId, session?.token],
+    queryFn: () => reconApi.getDemoRunReport(reportRunId!, opts),
+    enabled: Boolean(reportRunId && !demoMode),
+  });
+
+  const startDemoRunMutation = useMutation({
+    mutationFn: () =>
+      reconApi.startDemoRun(
+        {
+          duration_minutes: demoDurationMin,
+          target_transactions: demoTargetTxns,
+          incident_scenarios_target: 10,
+        },
+        opts
+      ),
+    onSuccess: async (res) => {
+      setReportRunId(res.run_id);
+      await queryClient.invalidateQueries({ queryKey: ["demo-run-current"] });
+    },
+  });
+
+  const stopDemoRunMutation = useMutation({
+    mutationFn: (emergency: boolean) =>
+      reconApi.stopDemoRun(demoRunQuery.data!.run!.run_id, opts, emergency),
+    onSuccess: async (res) => {
+      setReportRunId(res.run_id);
+      await queryClient.invalidateQueries({ queryKey: ["demo-run-current"] });
+      await queryClient.invalidateQueries({ queryKey: ["demo-run-report"] });
+    },
+  });
+
+  const showcaseStatusQuery = useQuery({
+    queryKey: ["demo-showcase-status", demoMode, session?.token],
+    queryFn: () => reconApi.getShowcaseStatus(opts),
+    enabled: !demoMode,
+    retry: 1,
+  });
+
+  const seedShowcaseMutation = useMutation({
+    mutationFn: () => reconApi.seedShowcasePack(opts),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries();
+    },
+  });
+
+  const resetShowcaseMutation = useMutation({
+    mutationFn: () => reconApi.resetShowcasePack(opts),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries();
+    },
   });
 
   const syntheticGenMutation = useMutation({
@@ -235,6 +299,188 @@ export function SettingsPage() {
                 </button>
               </div>
             </div>
+          </section>
+        ) : null}
+
+        {!demoMode ? (
+          <section className="border border-[#D8D8D8] bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#D8D8D8] bg-[#F7F7F7] px-5 py-3">
+              <h2 className="text-xs font-medium uppercase tracking-[0.12em] text-[#111111]">
+                Live AUREN → RECON demonstration run
+              </h2>
+              <span className="font-mono text-[11px] text-[#777777]">
+                {demoRunQuery.data?.run?.status || "IDLE"}
+              </span>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-medium text-[#111111]">
+                    Continuous commerce & failure simulation
+                  </p>
+                  <p className="mt-1 text-xs text-[#777777]">
+                    Generates live AUREN checkouts with simulated payments and controlled failures; human approval & execution remain manual.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Demonstration duration"
+                    value={demoDurationMin}
+                    onChange={(e) => setDemoDurationMin(Number(e.target.value))}
+                    disabled={Boolean(demoRunQuery.data?.active)}
+                    className="border border-[#D8D8D8] bg-white px-2.5 py-1.5 text-xs text-[#111111]"
+                  >
+                    <option value={10}>10 minutes</option>
+                    <option value={12}>12 minutes</option>
+                    <option value={15}>15 minutes</option>
+                  </select>
+                  <select
+                    aria-label="Target transactions"
+                    value={demoTargetTxns}
+                    onChange={(e) => setDemoTargetTxns(Number(e.target.value))}
+                    disabled={Boolean(demoRunQuery.data?.active)}
+                    className="border border-[#D8D8D8] bg-white px-2.5 py-1.5 text-xs text-[#111111]"
+                  >
+                    <option value={1500}>1,500 txns</option>
+                    <option value={2000}>2,000 txns</option>
+                    <option value={3000}>3,000 txns</option>
+                  </select>
+                  {!demoRunQuery.data?.active ? (
+                    <button
+                      type="button"
+                      disabled={startDemoRunMutation.isPending}
+                      onClick={() => startDemoRunMutation.mutate()}
+                      className="border border-[#111111] bg-[#111111] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                    >
+                      Start demonstration
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={stopDemoRunMutation.isPending}
+                        onClick={() => stopDemoRunMutation.mutate(false)}
+                        className="border border-[#111111] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] disabled:opacity-50"
+                      >
+                        Stop
+                      </button>
+                      <button
+                        type="button"
+                        disabled={stopDemoRunMutation.isPending}
+                        onClick={() => stopDemoRunMutation.mutate(true)}
+                        className="border border-[#111111] bg-[#111111] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                      >
+                        Emergency stop
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {startDemoRunMutation.error ? (
+                <div className="border border-[#111111] bg-[#F7F7F7] px-3 py-2 text-xs text-[#111111]">
+                  {startDemoRunMutation.error instanceof Error
+                    ? startDemoRunMutation.error.message
+                    : "Failed to start demonstration."}
+                </div>
+              ) : null}
+
+              {demoRunQuery.data?.run ? (
+                <div className="grid grid-cols-2 gap-px border border-[#D8D8D8] bg-[#D8D8D8] sm:grid-cols-4 text-xs">
+                  <div className="bg-white p-3">
+                    <span className="text-[10px] uppercase text-[#777777]">Elapsed / Remaining</span>
+                    <p className="mt-0.5 font-mono text-[#111111]">
+                      {demoRunQuery.data.run.elapsed_seconds}s / {demoRunQuery.data.run.remaining_seconds}s
+                    </p>
+                  </div>
+                  <div className="bg-white p-3">
+                    <span className="text-[10px] uppercase text-[#777777]">Txns / Consumed</span>
+                    <p className="mt-0.5 font-mono text-[#111111]">
+                      {demoRunQuery.data.run.transactions_generated} / {demoRunQuery.data.run.events_consumed}
+                    </p>
+                  </div>
+                  <div className="bg-white p-3">
+                    <span className="text-[10px] uppercase text-[#777777]">Incidents / Awaiting</span>
+                    <p className="mt-0.5 font-mono text-[#111111]">
+                      {demoRunQuery.data.run.incidents_detected} / {demoRunQuery.data.run.awaiting_approval}
+                    </p>
+                  </div>
+                  <div className="bg-white p-3">
+                    <span className="text-[10px] uppercase text-[#777777]">Verified / Errors</span>
+                    <p className="mt-0.5 font-mono text-[#111111]">
+                      {demoRunQuery.data.run.verified_recoveries} / {demoRunQuery.data.run.errors_count}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+
+              {demoRunQuery.data?.run && !demoRunQuery.data.active ? (
+                <div className="flex items-center justify-between border border-[#D8D8D8] bg-[#F7F7F7] px-4 py-2.5 text-xs">
+                  <span>
+                    Final report ready for <span className="font-mono">{demoRunQuery.data.run.run_id}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setReportRunId(demoRunQuery.data!.run!.run_id)}
+                    className="border border-[#111111] bg-white px-3 py-1 text-xs font-medium text-[#111111]"
+                  >
+                    Load report
+                  </button>
+                </div>
+              ) : null}
+
+              {demoReportQuery.data ? (
+                <pre className="max-h-72 overflow-auto border border-[#D8D8D8] bg-[#F7F7F7] p-3 font-mono text-[11px] text-[#111111]">
+                  {JSON.stringify(demoReportQuery.data, null, 2)}
+                </pre>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {!demoMode ? (
+          <section className="border border-[#D8D8D8] bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#D8D8D8] bg-[#F7F7F7] px-5 py-3">
+              <h2 className="text-xs font-medium uppercase tracking-[0.12em] text-[#111111]">
+                Demo showcase scenario pack (8 curated cases)
+              </h2>
+              <span className="font-mono text-[11px] text-[#777777]">
+                {showcaseStatusQuery.data?.count ?? 0} active
+              </span>
+            </div>
+            <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-sm font-medium text-[#111111]">
+                  Curated operator decision scenarios
+                </p>
+                <p className="mt-1 text-xs text-[#777777]">
+                  Seeds 8 isolated DEMO SHOWCASE scenarios (APPROVE, REJECT, WAIT, ESCALATE) without affecting live AUREN or historical records.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={seedShowcaseMutation.isPending}
+                  onClick={() => seedShowcaseMutation.mutate()}
+                  className="border border-[#111111] bg-[#111111] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                >
+                  {seedShowcaseMutation.isPending ? "Seeding..." : "Seed 8 showcase scenarios"}
+                </button>
+                <button
+                  type="button"
+                  disabled={resetShowcaseMutation.isPending}
+                  onClick={() => resetShowcaseMutation.mutate()}
+                  className="border border-[#D8D8D8] bg-white px-3 py-1.5 text-xs font-medium text-[#111111] hover:border-[#111111] disabled:opacity-50"
+                >
+                  Reset showcase
+                </button>
+              </div>
+            </div>
+            {seedShowcaseMutation.error || resetShowcaseMutation.error ? (
+              <div className="border-t border-[#D8D8D8] bg-[#F7F7F7] px-5 py-2.5 text-xs text-[#111111]">
+                {((seedShowcaseMutation.error || resetShowcaseMutation.error) as Error).message}
+              </div>
+            ) : null}
           </section>
         ) : null}
       </div>

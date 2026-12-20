@@ -10,11 +10,13 @@ import { RecoveryPlan } from "@/components/recovery/RecoveryPlan";
 import { RecoveryProgression } from "@/components/recovery/RecoveryProgression";
 import { VerificationPanel } from "@/components/recovery/VerificationPanel";
 import { EvidencePanel } from "@/components/transactions/EvidencePanel";
+import { IncidentAuditTimeline } from "@/components/transactions/IncidentAuditTimeline";
 import { IncidentBriefing } from "@/components/transactions/IncidentBriefing";
 import { TransactionDetails } from "@/components/transactions/TransactionDetails";
 import { VerificationSummary } from "@/components/transactions/VerificationSummary";
 import { ErrorState, LoadingState } from "@/components/ui/StatePanels";
 import { useRecon } from "@/context/ReconContext";
+import { formatTimestamp } from "@/lib/utils";
 
 export function TransactionDetailsPage() {
   const { id } = useParams<{ id: string }>();
@@ -26,15 +28,29 @@ export function TransactionDetailsPage() {
 
   const opts = { token: session?.token ?? null, demoMode };
 
-  const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
-    queryKey: ["transaction", id, demoMode, session?.token],
-    queryFn: () => reconApi.getTransaction(id!, opts),
-    enabled: Boolean(id),
+  const { data, isLoading, isError, error, refetch, isFetching, dataUpdatedAt } =
+    useQuery({
+      queryKey: ["transaction", id, demoMode, session?.token],
+      queryFn: () => reconApi.getTransaction(id!, opts),
+      enabled: Boolean(id),
+      refetchInterval: 10_000,
+      refetchIntervalInBackground: false,
+      retry: 1,
+    });
+
+  const auditQuery = useQuery({
+    queryKey: ["incident-audit", data?.incident_id, demoMode, session?.token],
+    queryFn: () => reconApi.getIncidentAudit(data!.incident_id!, opts),
+    enabled: Boolean(data?.incident_id),
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
+    retry: 1,
   });
 
   const invalidateAll = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["transaction", id] }),
+      queryClient.invalidateQueries({ queryKey: ["incident-audit", data?.incident_id] }),
       queryClient.invalidateQueries({ queryKey: ["overview"] }),
       queryClient.invalidateQueries({ queryKey: ["transactions"] }),
       queryClient.invalidateQueries({ queryKey: ["recoveries"] }),
@@ -107,7 +123,7 @@ export function TransactionDetailsPage() {
       onRefresh={() => void refetch()}
       isRefreshing={isFetching}
     >
-      <div className="mb-6">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
         <Link
           to="/app"
           className="inline-flex items-center gap-1.5 text-xs font-medium text-[#777777] hover:text-[#111111]"
@@ -115,6 +131,11 @@ export function TransactionDetailsPage() {
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>Back to overview</span>
         </Link>
+        {dataUpdatedAt ? (
+          <span className="font-mono text-[11px] text-[#777777]">
+            Last updated: {formatTimestamp(new Date(dataUpdatedAt).toISOString())}
+          </span>
+        ) : null}
       </div>
 
       {isLoading ? (
@@ -151,6 +172,7 @@ export function TransactionDetailsPage() {
             idempotencyReference={
               data.recovery_recommendation.idempotency_reference
             }
+            prechecks={data.backend_recovery?.prechecks}
             isAuthenticated={Boolean(session?.user || session?.token) || demoMode}
             isApproving={approveMutation.isPending}
             isRejecting={rejectMutation.isPending}
@@ -159,13 +181,22 @@ export function TransactionDetailsPage() {
             onReject={(reason) => rejectMutation.mutate(reason)}
           />
 
-          {data.execution_report ? (
+          {data.execution_report &&
+          data.incident_status !== "recovered" &&
+          data.backend_recovery?.verification_status !== "VERIFIED" ? (
             <VerificationPanel
               incidentStatus={data.incident_status}
               verification={data.execution_report.manual_verification}
               isSubmitting={verifyMutation.isPending}
               error={verifyError}
               onConfirmClose={(payload) => verifyMutation.mutate(payload)}
+            />
+          ) : null}
+
+          {data.incident_id ? (
+            <IncidentAuditTimeline
+              items={auditQuery.data?.items ?? []}
+              isLoading={auditQuery.isLoading}
             />
           ) : null}
 

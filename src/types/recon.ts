@@ -37,6 +37,14 @@ export interface InvestigationFindings {
   business_impact: string;
 }
 
+export interface DecisionRecommendation {
+  recommended_decision: "APPROVE" | "REJECT" | "WAIT" | "ESCALATE";
+  explanation: string;
+  preconditions: string[];
+  risks_of_proceeding: string[];
+  missing_evidence: string[];
+}
+
 export interface ExplainableRCA {
   primary_hypothesis: string;
   supporting_evidence: string[];
@@ -70,6 +78,7 @@ export interface ExplainableRCA {
   }>;
   knowledge_gaps?: string[];
   recommendation_confidence?: string;
+  decision_recommendation?: DecisionRecommendation | null;
 }
 
 export interface AgentTraceEntry {
@@ -104,6 +113,114 @@ export interface ExecutionReport {
   manual_verification: ManualVerificationState;
 }
 
+export type PrecheckStatus =
+  | "PASS"
+  | "FAIL"
+  | "WARNING"
+  | "NOT CHECKED"
+  | "NOT APPLICABLE";
+
+export interface PrecheckItem {
+  check_id: string;
+  name: string;
+  description: string;
+  status: PrecheckStatus;
+  reason: string;
+  mandatory: boolean;
+  blocks_approval: boolean;
+  blocks_execution: boolean;
+}
+
+export interface RecoveryPrecheckSummary {
+  recovery_id: string;
+  operation_type: string;
+  target: string;
+  overall_status: "PASS" | "FAIL" | "WARNING";
+  can_approve: boolean;
+  can_execute: boolean;
+  evaluated_at: string;
+  checks: PrecheckItem[];
+}
+
+export interface IncidentAuditItem {
+  id: string;
+  incident_id: string;
+  actor: string;
+  actor_type: "HUMAN" | "SYSTEM";
+  action: string;
+  description: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface IncidentAuditResponse {
+  incident_id: string;
+  lifecycle_status: string;
+  items: IncidentAuditItem[];
+}
+
+export interface SystemNotificationItem {
+  id: string;
+  event_id: string;
+  notification_type: string;
+  target_entity_id: string;
+  message: string;
+  status: string;
+  created_at: string;
+}
+
+export interface SystemNotificationsResponse {
+  delivery_mode: string;
+  external_delivery_enabled: boolean;
+  items: SystemNotificationItem[];
+}
+
+export interface DemoRunSnapshot {
+  run_id: string;
+  status: string;
+  duration_minutes: number;
+  target_transactions: number;
+  started_at: string;
+  ended_at: string | null;
+  elapsed_seconds: number;
+  remaining_seconds: number;
+  transactions_generated: number;
+  successful_checkouts: number;
+  faults_injected: number;
+  logs_generated: number;
+  projected_transactions: number;
+  events_consumed: number;
+  incidents_detected: number;
+  investigations_completed: number;
+  awaiting_approval: number;
+  verified_recoveries: number;
+  errors_count: number;
+  last_error: string | null;
+  report_available: boolean;
+  payment_mode: string;
+  ai_mode: string;
+}
+
+export interface DemoRunReport extends DemoRunSnapshot {
+  incidents_by_category: Record<string, number>;
+  incidents_by_severity: Record<string, number>;
+  recovery_summary: {
+    total_proposals: number;
+    approved: number;
+    rejected: number;
+    executed_completed: number;
+    verified: number;
+    blocked_or_failed: number;
+  };
+  audit_events_recorded: number;
+  worker_health: {
+    status: string;
+    kafka_connected: boolean;
+    kafka_groups_healthy: number;
+    kafka_groups_total: number;
+  };
+}
+
 export interface BackendRecoveryRecord {
   id: string;
   incident_id: string;
@@ -127,6 +244,7 @@ export interface BackendRecoveryRecord {
   execution_result: string | null;
   before_state_json: string | null;
   after_state_json: string | null;
+  prechecks?: RecoveryPrecheckSummary | null;
 }
 
 export interface TransactionRecord {
@@ -139,14 +257,18 @@ export interface TransactionRecord {
   issue_type: string;
   detection_time: string;
   incident_status: IncidentStatus;
+  data_origin?: string;
   verification_summary: VerificationSummary;
   investigation_findings: InvestigationFindings;
   recovery_recommendation: RecoveryRecommendation;
   execution_report: ExecutionReport | null;
   rca?: ExplainableRCA | null;
   agent_trace?: AgentTraceEntry[];
+  incident_id?: string | null;
   recovery_id?: string | null;
   backend_recovery?: BackendRecoveryRecord | null;
+  diagnosis_stale?: boolean;
+  stale_reason?: string | null;
 }
 
 export type RecoveryActivityStatus =
@@ -217,6 +339,7 @@ export interface SystemHealthResponse {
     status: string;
     lag: number | null;
     processed_count: number;
+    failed_count?: number;
     dlq_count: number;
   }>;
   ai_mode?: string;

@@ -7,20 +7,44 @@ import { RecentActivity } from "@/components/dashboard/RecentActivity";
 import { AppShell } from "@/components/layout/AppShell";
 import { ErrorState, LoadingState } from "@/components/ui/StatePanels";
 import { useRecon } from "@/context/ReconContext";
+import { formatTimestamp } from "@/lib/utils";
 
 export function OverviewPage() {
   const { session, demoMode, setDemoMode } = useRecon();
   const opts = { token: session?.token ?? null, demoMode };
 
-  const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
-    queryKey: ["overview", demoMode, session?.token],
-    queryFn: () => reconApi.getOverview(opts),
-  });
+  const { data, isLoading, isError, error, refetch, isFetching, dataUpdatedAt } =
+    useQuery({
+      queryKey: ["overview", demoMode, session?.token],
+      queryFn: () => reconApi.getOverview(opts),
+      refetchInterval: 10_000,
+      refetchIntervalInBackground: false,
+      retry: 1,
+    });
 
   const healthQuery = useQuery({
     queryKey: ["system-health", demoMode, session?.token],
     queryFn: () => reconApi.getSystemHealth(opts),
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
+    retry: 1,
   });
+
+  const notificationsQuery = useQuery({
+    queryKey: ["system-notifications", demoMode, session?.token],
+    queryFn: () => reconApi.getSystemNotifications(opts),
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    retry: 1,
+  });
+
+  const consumers = healthQuery.data?.consumers ?? [];
+  const dlqTotal = consumers.reduce((acc, c) => acc + (c.dlq_count || 0), 0);
+  const failedConsumerEvents = consumers.reduce(
+    (acc, c) => acc + (c.failed_count || 0),
+    0
+  );
+  const unhealthyConsumers = consumers.filter((c) => !c.healthy).length;
 
   return (
     <AppShell
@@ -28,6 +52,7 @@ export function OverviewPage() {
       onRefresh={() => {
         void refetch();
         void healthQuery.refetch();
+        void notificationsQuery.refetch();
       }}
       isRefreshing={isFetching}
     >
@@ -37,6 +62,9 @@ export function OverviewPage() {
         </h1>
         <p className="mt-1 text-xs text-[#777777]">
           Live operational summary of monitored transactions, open incidents, and verified recoveries.
+          {dataUpdatedAt
+            ? ` · Last updated ${formatTimestamp(new Date(dataUpdatedAt).toISOString())}`
+            : ""}
         </p>
       </div>
 
@@ -63,8 +91,8 @@ export function OverviewPage() {
               {healthQuery.data.kafka_mode === "SIMULATED_SQLITE"
                 ? "Simulated local event stream"
                 : healthQuery.data.kafka_health === "HEALTHY"
-                  ? `Event stream healthy (${healthQuery.data.consumers?.filter((c) => c.healthy).length ?? 0}/${healthQuery.data.consumers?.length ?? 0} groups)`
-                  : `Event stream ${String(healthQuery.data.kafka_health || "degraded").toLowerCase()}`}
+                  ? `Event stream healthy (${consumers.filter((c) => c.healthy).length}/${consumers.length} groups · DLQ ${dlqTotal})`
+                  : `Event stream ${String(healthQuery.data.kafka_health || "degraded").toLowerCase()} (DLQ ${dlqTotal})`}
             </span>
           </div>
           <div className="bg-[#F7F7F7] px-4 py-3">
@@ -127,6 +155,75 @@ export function OverviewPage() {
           ) : null}
           <AttentionList transactions={data.requires_attention} />
           <RecentActivity activities={data.recent_activity} />
+
+          {dlqTotal > 0 || failedConsumerEvents > 0 || unhealthyConsumers > 0 ? (
+            <section
+              aria-label="Operational stream warnings"
+              className="mt-8 border border-[#111111] bg-[#F7F7F7] px-4 py-3 text-xs text-[#111111]"
+            >
+              <p className="font-medium uppercase tracking-wider text-[11px]">
+                CRITICAL / WARNING — Event stream & consumer alerts
+              </p>
+              <p className="mt-1 text-[#777777]">
+                DLQ events: <span className="font-mono text-[#111111]">{dlqTotal}</span>{" "}
+                · Consumer failures:{" "}
+                <span className="font-mono text-[#111111]">{failedConsumerEvents}</span>{" "}
+                · Unhealthy groups:{" "}
+                <span className="font-mono text-[#111111]">{unhealthyConsumers}</span>
+              </p>
+            </section>
+          ) : null}
+
+          {notificationsQuery.data ? (
+            <section className="mt-8 border border-[#D8D8D8] bg-white">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#D8D8D8] bg-[#F7F7F7] px-4 py-2.5">
+                <h2 className="text-xs font-medium uppercase tracking-wider text-[#777777]">
+                  Operational notifications
+                </h2>
+                <span className="font-mono text-[11px] text-[#777777]">
+                  {notificationsQuery.data.external_delivery_enabled
+                    ? "External delivery active"
+                    : "Internally recorded only (external delivery disabled)"}
+                </span>
+              </div>
+              {notificationsQuery.data.items.length === 0 ? (
+                <div className="px-4 py-3 text-xs text-[#777777]">
+                  No operational notifications recorded.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#D8D8D8]">
+                  {notificationsQuery.data.items.slice(0, 5).map((n) => {
+                    const upper = n.notification_type.toUpperCase();
+                    const level =
+                      upper.includes("FAILED") || upper.includes("REJECTED")
+                        ? "CRITICAL"
+                        : upper.includes("DETECTED") || upper.includes("WARNING")
+                          ? "WARNING"
+                          : "INFO";
+                    return (
+                      <div
+                        key={n.id}
+                        className="flex flex-col gap-1 px-4 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0">
+                          <span className="mr-2 border border-[#D8D8D8] bg-[#F7F7F7] px-1.5 py-0.5 font-mono text-[10px] text-[#111111]">
+                            {level}
+                          </span>
+                          <span className="text-[#111111]">{n.message}</span>
+                          <span className="ml-2 font-mono text-[11px] text-[#777777]">
+                            ({n.target_entity_id})
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[11px] text-[#777777] tabular-nums">
+                          {formatTimestamp(n.created_at)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : null}
 
           {healthQuery.data && healthQuery.data.recent_deployments.length > 0 ? (
             <section className="mt-8 border border-[#D8D8D8] bg-white">

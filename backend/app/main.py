@@ -7,7 +7,7 @@ from sqlalchemy import func, select, text
 
 from sqlalchemy.pool import StaticPool
 from backend.app import database
-from backend.app.api import auth, dashboard, incidents, recovery, synthetic, system, transactions
+from backend.app.api import auth, dashboard, demo, incidents, recovery, synthetic, system, transactions
 from backend.app.config import settings
 from backend.app.database import Base
 from backend.app.models.consumer_idempotency import KafkaDlqEvent
@@ -171,3 +171,4 @@ app.include_router(incidents.router)
 app.include_router(recovery.router)
 app.include_router(system.router)
 app.include_router(synthetic.router)
+app.include_router(demo.router)

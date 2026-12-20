@@ -29,3 +29,20 @@ class IncidentEvidenceOut(BaseModel):
     severity: str
     status: str
     evidence: dict
+
+
+class AuditLogItemOut(BaseModel):
+    id: str
+    incident_id: str
+    actor: str
+    actor_type: str  # HUMAN | SYSTEM
+    action: str
+    description: str
+    details: dict
+    created_at: datetime
+
+
+class IncidentAuditOut(BaseModel):
+    incident_id: str
+    lifecycle_status: str
+    items: list[AuditLogItemOut]

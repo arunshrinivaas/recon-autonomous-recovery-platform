@@ -17,8 +17,13 @@ export function TransactionRow({
           <p className="font-mono text-xs font-medium text-[#111111] truncate">
             {transaction.transaction_reference}
           </p>
-          <div className="mt-1">
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <StatusLabel status={transaction.incident_status} />
+            {transaction.data_origin === "DEMO_SHOWCASE" ? (
+              <span className="border border-[#111111] bg-[#F7F7F7] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#111111]">
+                DEMO SHOWCASE
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="font-mono text-xs font-medium text-[#111111] tabular-nums whitespace-nowrap">
@@ -86,7 +91,14 @@ export function TransactionRow({
         </div>
 
         <div className="flex items-center justify-between gap-3 pt-1">
-          <StatusLabel status={transaction.incident_status} />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StatusLabel status={transaction.incident_status} />
+            {transaction.data_origin === "DEMO_SHOWCASE" ? (
+              <span className="border border-[#111111] bg-[#F7F7F7] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#111111]">
+                DEMO SHOWCASE
+              </span>
+            ) : null}
+          </div>
           <Link
             to={`/app/transactions/${transaction.id}`}
             className="inline-flex items-center gap-1 border border-[#111111] bg-[#111111] px-3 py-1.5 text-xs font-medium text-white"

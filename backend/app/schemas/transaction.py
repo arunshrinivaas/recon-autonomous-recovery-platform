@@ -40,6 +40,7 @@ class TransactionOut(BaseModel):
     order_status: str = "MISSING"
     issue_type: str = "None"
     incident_status: str = "RECONCILED"
+    data_origin: str = "SYNTHETIC"
     created_at: datetime
     updated_at: datetime
 
